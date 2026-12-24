@@ -12,11 +12,15 @@ export const LIFECYCLE_EVENTS = new Set([
 	'garbage',
 	'incoming',
 	'outgoing',
+	'error',
 ])
 
 // Server defaults
 export const DEFAULT_PORT = 3001
 export const DEFAULT_MAX_MESSAGE_SIZE_MB = 5
+export const DEFAULT_MAX_BUFFERED_AMOUNT_MB = 64
+
+export const MEGABYTE = 1024 * 1024
 
 // Server bounds
 export const MAX_PORT = 65535

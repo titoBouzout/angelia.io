@@ -33,9 +33,9 @@ class GoodChat {
 	theMessage(
 		socket: Socket,
 		data: string,
-		reply?: (v: string) => void,
+		reply: (v: string) => void,
 	) {
-		reply?.(data.toUpperCase())
+		reply(data.toUpperCase())
 	}
 	// extra helper — not in the map, still allowed
 	helper() {}

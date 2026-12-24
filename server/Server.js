@@ -10,10 +10,12 @@ import {
 } from './utils.js'
 
 import {
+	DEFAULT_MAX_BUFFERED_AMOUNT_MB,
 	DEFAULT_MAX_MESSAGE_SIZE_MB,
 	DEFAULT_PORT,
 	LIFECYCLE_EVENTS,
 	MAX_PORT,
+	MEGABYTE,
 	encoded,
 	framed,
 } from './constants.js'
@@ -23,7 +25,7 @@ import {
 	TIMEOUT_MS,
 } from '../shared/protocol.js'
 
-import { Socket } from './Socket.js'
+import { Socket, drop } from './Socket.js'
 import { Emitter } from './Emitter.js'
 
 import { nextTick } from 'node:process'
@@ -35,9 +37,8 @@ import { createServer as createHttpsServer } from 'node:https'
 
 import { WebSocketServer } from 'ws'
 
-// Close code for a connection that ended without a close frame, which is
-// what `terminate()` does.
-const ABNORMAL_CLOSURE = 1006
+// HTTP status of a connection `verify` refuses.
+const FORBIDDEN = 403
 
 // Let's Encrypt writes the cert and key in quick succession; coalescing
 // avoids two reloads back-to-back.
@@ -49,18 +50,24 @@ const DEFAULT_WATCH_DEBOUNCE_MS = 1000
  * @typedef {object} ServerListenOptions
  * @property {string} [hostname] Interface to bind to.
  * @property {number} [port] TCP port; `0` lets the OS pick one, readable
- *   from `port` after `listen()`.
+ *   from `port` after `listen()`. An invalid one throws a `RangeError`.
  * @property {string} [path] WebSocket path clients connect to.
  * @property {number} [maxMessageSize] Max size of a single incoming
  *   message, in megabytes.
+ * @property {number} [maxBufferedAmount] Megabytes a client may leave
+ *   unread before the server drops it.
+ * @property {(request: ConnectRequest) => boolean | Promise<boolean>} [verify]
+ *   Whether to accept a connection, asked before it opens; e.g. check
+ *   `headers.origin` when cookies sign people in. Refused with a 403.
  * @property {boolean} [skipUTF8Validation] Skip `ws`'s UTF-8 validation
  *   of incoming text frames; `false` closes connections that send
  *   invalid UTF-8.
  * @property {string} [cert] Path to the PEM-encoded TLS certificate.
  *   With `privKey` the server speaks `wss://`, otherwise `ws://`.
  * @property {string} [privKey] Path to the PEM-encoded private key.
- * @property {boolean} [trustProxy] Read the client IP from
- *   `X-Forwarded-For`; only behind a trusted proxy, it's spoofable.
+ * @property {boolean | number} [trustProxy] How many trusted proxies are
+ *   in front, each appending to `X-Forwarded-For`, to read the client IP
+ *   from it; `true` is one. More than there are makes it spoofable.
  * @property {boolean} [watch] Watch `cert` / `privKey` and call
  *   `reloadCerts()` when they change (Let's Encrypt renewals).
  * @property {number} [watchDebounceMs] Wait after a watcher event before
@@ -68,7 +75,7 @@ const DEFAULT_WATCH_DEBOUNCE_MS = 1000
  */
 
 /**
- * Info about the upgrade request, passed to `connect`.
+ * Info about the upgrade request, passed to `connect` and `verify`.
  *
  * @typedef {object} ConnectRequest
  * @property {import('node:http').IncomingHttpHeaders} headers
@@ -86,6 +93,7 @@ const DEFAULT_WATCH_DEBOUNCE_MS = 1000
  * @property {(socket: Socket, data: any) => void} [garbage]
  * @property {(socket: Socket, messages: any[]) => void} [incoming]
  * @property {(socket: Socket, messages: any[]) => void} [outgoing]
+ * @property {(error: unknown, socket?: Socket) => void} [error]
  */
 
 /**
@@ -95,7 +103,7 @@ const DEFAULT_WATCH_DEBOUNCE_MS = 1000
  * 	[K in keyof ServerEvents]?: (
  * 		socket: Socket,
  * 		data: ServerEvents[K],
- * 		reply?: (v: EventValue<ServerReplies, K>) => void,
+ * 		reply: (v?: EventValue<ServerReplies, K>) => void,
  * 	) => void
  * }} UserHandlers
  */
@@ -128,6 +136,12 @@ function register(registry, name, handler) {
 	}
 }
 
+/**
+ * @param {import('node:http').IncomingMessage} request
+ * @returns {ConnectRequest}
+ */
+const connectRequest = ({ headers, url = '' }) => ({ headers, url })
+
 /** @param {{ cert: string; privKey: string }} paths */
 const readCerts = ({ cert, privKey }) =>
 	Promise.all([readFile(cert, 'utf8'), readFile(privKey, 'utf8')])
@@ -139,6 +153,8 @@ const readCerts = ({ cert, privKey }) =>
 export class Server extends Emitter {
 	/** @type {ServerListenOptions | null} */
 	#listenOptions = null
+	/** @type {Promise<void> | null} The `listen()` under way, if any. */
+	#starting = null
 	/** @type {import('node:fs').FSWatcher[]} */
 	#certWatchers = []
 	/** @type {NodeJS.Timeout | null} */
@@ -187,10 +203,12 @@ export class Server extends Emitter {
 
 
 		this.maxMessageSize = DEFAULT_MAX_MESSAGE_SIZE_MB
+		this.maxBufferedAmount = DEFAULT_MAX_BUFFERED_AMOUNT_MB
 
 		/**
-		 * When true, read `x-forwarded-for` from the upgrade headers for
-		 * the client IP. Only enable when a trusted proxy is in front.
+		 * How many trusted proxies in front append to `x-forwarded-for`.
+		 *
+		 * @type {boolean | number}
 		 */
 		this.trustProxy = false
 
@@ -235,15 +253,32 @@ export class Server extends Emitter {
 	 */
 	async listen(options = {}) {
 		// Double-listen would leak the old server and intervals.
-		if (this.io) {
+		if (this.io || this.#starting) {
 			throw new Error(
 				'Server.listen() already called: this server is already listening. Call stop() first, or create another Server for a second port.',
 			)
 		}
+		this.#starting = this.#start(options)
+		try {
+			await this.#starting
+		} finally {
+			this.#starting = null
+		}
+	}
 
+	/** @param {ServerListenOptions} options */
+	async #start(options) {
 		if (!options.cert !== !options.privKey) {
 			throw new Error(
 				'listen() requires both `cert` and `privKey`, or neither: only one was given. Pass both to serve wss://, neither for ws://.',
+			)
+		}
+
+		// 0 lets the OS pick; the bound port is read back below.
+		const port = +(options.port ?? this.port)
+		if (!Number.isInteger(port) || port < 0 || port > MAX_PORT) {
+			throw new RangeError(
+				`listen() got port ${options.port}; it must be an integer from 0 to ${MAX_PORT}.`,
 			)
 		}
 
@@ -258,13 +293,7 @@ export class Server extends Emitter {
 				: null
 
 		this.hostname = options.hostname || this.hostname
-
-		// 0 lets the OS pick; the bound port is read back below.
-		const port = +(options.port ?? this.port)
-		this.port =
-			Number.isInteger(port) && port >= 0 && port <= MAX_PORT
-				? port
-				: this.port
+		this.port = port
 
 		this.path = options.path || this.path
 
@@ -272,7 +301,11 @@ export class Server extends Emitter {
 		this.maxMessageSize =
 			maxMessageSize > 0 ? maxMessageSize : DEFAULT_MAX_MESSAGE_SIZE_MB
 
-		this.trustProxy = !!options.trustProxy
+		const maxBufferedAmount = +(options.maxBufferedAmount ?? 0)
+		this.maxBufferedAmount =
+			maxBufferedAmount > 0 ? maxBufferedAmount : DEFAULT_MAX_BUFFERED_AMOUNT_MB
+
+		this.trustProxy = options.trustProxy ?? false
 
 		// No plain-HTTP endpoints: everything but the upgrade is a 404.
 		/** @type {import('node:http').RequestListener} */
@@ -288,21 +321,22 @@ export class Server extends Emitter {
 			path: this.path,
 			perMessageDeflate: false,
 			clientTracking: false,
-			maxPayload: this.maxMessageSize * 1024 * 1024,
+			maxPayload: this.maxMessageSize * MEGABYTE,
 			// Invalid UTF-8 only decodes to U+FFFD, and browsers never send
 			// it, so validating every frame is wasted work by default.
 			skipUTF8Validation: options.skipUTF8Validation ?? true,
+			verifyClient: options.verify && this.#verifier(options.verify),
 		})
 		io.on('connection', this.#onconnection)
-		io.on('error', this.#onerror)
 
 		try {
 			await new Promise((resolve, reject) => {
-				httpServer.once('error', reject)
+				// `io` passes on the HTTP server's errors.
+				io.once('error', reject)
 				// A deeper accept queue than Node's default absorbs reconnect storms.
 				const listening = { port: this.port, host: this.hostname, backlog: 1024 }
 				httpServer.listen(listening, () => {
-					httpServer.off('error', reject)
+					io.off('error', reject)
 					resolve(undefined)
 				})
 			})
@@ -310,7 +344,7 @@ export class Server extends Emitter {
 			io.close()
 			throw err
 		}
-		httpServer.on('error', this.#onerror)
+		io.on('error', this.#onerror)
 
 		const address = httpServer.address()
 		if (address && typeof address === 'object') this.port = address.port
@@ -488,7 +522,14 @@ export class Server extends Emitter {
 	#onconnection = (io, request) => {
 		// URL-packed messages come off the params before `connect` sees them.
 		const [query, m] = params(request.url, PACKED_PARAM)
-		const socket = new this.SocketClass(io, request, this, query)
+		let socket
+		try {
+			socket = new this.SocketClass(io, request, this, query)
+		} catch (error) {
+			io.terminate()
+			this.report(error)
+			return
+		}
 
 		socket.listen()
 
@@ -496,13 +537,11 @@ export class Server extends Emitter {
 
 		this.sockets.add(socket)
 
-		this.hooks.connect?.(socket, {
-			headers: request.headers,
-			url: request.url || '',
-		})
+		const welcomed = this.fire('connect', socket, connectRequest(request))
 
-		// A `connect` listener may have already disconnected the socket.
-		if (m !== null && !socket.closed) {
+		// A `connect` listener may have disconnected the socket, or failed
+		// before it could.
+		if (m !== null && welcomed && !socket.closed) {
 			const bytes = Buffer.byteLength(m)
 			this.bytesReceived += bytes
 			socket.bytesReceived += bytes
@@ -511,6 +550,63 @@ export class Server extends Emitter {
 			else socket.garbage(m)
 		}
 
+	}
+
+	/**
+	 * `verify` as ws takes it. One that fails refuses the connection.
+	 *
+	 * @param {NonNullable<ServerListenOptions['verify']>} verify
+	 * @returns {import('ws').VerifyClientCallbackAsync}
+	 */
+	#verifier(verify) {
+		return async ({ req }, done) => {
+			let accepted = false
+			try {
+				accepted = await verify(connectRequest(req))
+			} catch (error) {
+				this.report(error)
+			}
+			done(accepted === true, FORBIDDEN)
+		}
+	}
+
+	/**
+	 * @internal Hand what a handler or hook threw to the `error` hook, so one
+	 * client's message can't take the others down; logged without one.
+	 * @param {unknown} error
+	 * @param {Socket} [socket]
+	 */
+	report(error, socket) {
+		if (!this.hooks.error) {
+			console.error(
+				'[angelia.io] a handler failed. The server keeps running; add an `error` listener to handle this.',
+				error,
+			)
+			return
+		}
+		try {
+			this.hooks.error(error, socket)
+		} catch (failure) {
+			console.error('[angelia.io] the `error` listener failed:', failure, 'as it was given:', error)
+		}
+	}
+
+	/**
+	 * @internal Call a hook, reporting what it throws. Returns whether it
+	 * didn't; true without a listener.
+	 * @param {'connect' | 'disconnect' | 'timeout' | 'garbage' | 'incoming' | 'outgoing'} name
+	 * @param {Socket} socket
+	 * @param {any} [a]
+	 * @param {any} [b]
+	 */
+	fire(name, socket, a, b) {
+		try {
+			this.hooks[name]?.(socket, a, b)
+			return true
+		} catch (error) {
+			this.report(error, socket)
+			return false
+		}
 	}
 
 	#onerror = err => {
@@ -540,7 +636,12 @@ export class Server extends Emitter {
 		const queue = this.queue
 		this.queue = this.drained
 		for (const socket of queue) {
-			socket.processQueue()
+			// One socket failing must not leave those after it waiting for good.
+			try {
+				socket.processQueue()
+			} catch (error) {
+				this.report(error, socket)
+			}
 		}
 		queue.length = 0
 		this.drained = queue
@@ -554,16 +655,19 @@ export class Server extends Emitter {
 	 *
 	 * @internal Called from Socket.processQueue.
 	 * @param {any[]} messages
-	 * @returns {Buffer[]}
+	 * @param {Socket} [socket] Who they go to
+	 * @returns {Buffer[] | null} null when none could be encoded
 	 */
-	cacheMessages(messages) {
+	cacheMessages(messages, socket) {
 		// A fan-out is usually one message: its frame lives on it, for as long as it does.
 		if (messages.length === 1) {
 			const m = messages[0]
 			if (m[framed]) {
 				this.messagesSentCacheHit++
 			} else {
-				m[framed] = frame(`[${m[encoded] ??= stringify(m)}]`)
+				const text = this.#encode(m, socket)
+				if (!text) return null
+				m[framed] = frame(`[${text}]`)
 			}
 			return m[framed]
 		}
@@ -578,10 +682,36 @@ export class Server extends Emitter {
 		if (batch) {
 			this.messagesSentCacheHit++
 		} else {
-			batch = frame(`[${messages.map(m => (m[encoded] ??= stringify(m))).join()}]`)
+			const texts = messages.map(m => this.#encode(m, socket)).filter(Boolean)
+			if (!texts.length) return null
+			batch = frame(`[${texts.join()}]`)
 			this.cache.set(key, batch)
 		}
 		return batch
+	}
+
+	/**
+	 * The JSON of `message`, or '' for one that has none (circular, too
+	 * deep, …): reported once however many sockets it goes to, and left out.
+	 *
+	 * @param {any} message
+	 * @param {Socket} [socket]
+	 * @returns {string}
+	 */
+	#encode(message, socket) {
+		if (message[encoded] === undefined) {
+			try {
+				message[encoded] = stringify(message)
+			} catch (error) {
+				message[encoded] = ''
+				this.report(error, socket)
+				// Never sent, so its reply can't come.
+				const pending = socket?.callbacks.get(message[2])
+				socket?.callbacks.delete(message[2])
+				pending?.cancel(/** @type {Error} */ (error))
+			}
+		}
+		return message[encoded]
 	}
 
 	#updateNow = () => {
@@ -596,10 +726,8 @@ export class Server extends Emitter {
 
 			if (delay > TIMEOUT_MS) {
 				socket.timedout = true
-				this.hooks.timeout?.(socket, delay)
-				socket.io.terminate()
-				// Clean up now, as `disconnect()` does, not on the close event.
-				socket.onclose(ABNORMAL_CLOSURE, '')
+				this.fire('timeout', socket, delay)
+				drop(socket)
 			}
 		}
 	}
@@ -611,6 +739,8 @@ export class Server extends Emitter {
 
 	/** Stop listening. Drops existing connections and frees the port. */
 	async stop() {
+		// `listen()`'s caller hears of its failure.
+		if (this.#starting) await this.#starting.catch(() => {})
 		const httpServer = this.httpServer
 		const io = this.io
 
@@ -624,8 +754,7 @@ export class Server extends Emitter {
 		if (!httpServer || !io) return
 
 		for (const socket of this.sockets) {
-			socket.io.terminate()
-			socket.onclose(ABNORMAL_CLOSURE, '')
+			drop(socket)
 		}
 		io.close()
 		await new Promise((resolve, reject) => {

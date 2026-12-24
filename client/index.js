@@ -14,6 +14,8 @@ const RECONNECTING =
 	'reconnecting: the connection dropped before the server replied'
 const DISCONNECTED =
 	'disconnected: disconnect(true) was called, so nothing more is sent or answered'
+// Params the client sets itself.
+const RESERVED_PARAMS = new Set([PACKED_PARAM, 'connid'])
 const EMPTY_KEY = "[angelia.io] the empty key '' is reserved for replies"
 const stringify = JSON.stringify
 const parse = JSON.parse
@@ -71,6 +73,9 @@ const newConnid = () =>
  *   server's `path` option.
  * @property {Record<string, any> | (() => Record<string, any>)} [params]
  *   Query params sent on connect; a function is called on every connect.
+ * @property {boolean} [pack] Send what is emitted before the first
+ *   connection in its URL, a round trip sooner. Such a message may be
+ *   handled twice, if the connection fails after the server took it.
  * @property {boolean} [noConnect] Don't connect until `connect()`.
  */
 
@@ -116,7 +121,10 @@ export default class Client {
 	#isReconnect = false
 	#reconnect = true
 	#packFailed = false
-	#online = () => this.connect()
+	/** @type {ReturnType<typeof setTimeout> | undefined} */
+	#retryTimer
+	// A connection may have died while the network was away, untold.
+	#online = () => (this.#io ? this.#io.check() : this.connect())
 
 	/** @param {ClientOptions} options */
 	constructor(options) {
@@ -148,6 +156,7 @@ export default class Client {
 	/** Open the socket; no-op while open or after `disconnect(true)`. */
 	connect() {
 		if (this.#io || !this.#reconnect) return
+		clearTimeout(this.#retryTimer)
 		// The same function again is no second listener.
 		addEventListener('online', this.#online)
 
@@ -156,10 +165,21 @@ export default class Client {
 
 		const { searchParams } = url
 		const p = this.options.params
-		const params = (isFunction(p) ? p() : p) || {}
+		let params
+		try {
+			params = (isFunction(p) ? p() : p) || {}
+		} catch (err) {
+			error('[angelia.io] the `params` function failed. The client tries again soon:', err)
+			this.#retryLater()
+			return
+		}
 
 		for (const [k, v] of Object.entries(params)) {
-			searchParams.append(k, v)
+			if (RESERVED_PARAMS.has(k)) {
+				error(`[angelia.io] the param '${k}' is reserved; it was not sent.`)
+			} else {
+				searchParams.append(k, v)
+			}
 		}
 		searchParams.append('connid', this.#connid)
 
@@ -237,13 +257,19 @@ export default class Client {
 			// away": an unloading page is gone before the delay ends, so it
 			// doesn't open a second connection, while a server that went
 			// away still gets a retry.
-			// `unref?.()` keeps a leaked Client from pinning a Node
-			// process alive; browsers return a number and skip it.
-			setTimeout(
-				() => this.connect(),
-				RETRY_MIN_MS + Math.random() * RETRY_JITTER_MS,
-			)?.unref?.()
+			this.#retryLater()
 		}
+	}
+
+	#retryLater() {
+		clearTimeout(this.#retryTimer)
+		this.#retryTimer = setTimeout(
+			() => this.connect(),
+			RETRY_MIN_MS + Math.random() * RETRY_JITTER_MS,
+		)
+		// Keeps a leaked Client from pinning a Node process alive; browsers
+		// return a number and skip it.
+		this.#retryTimer?.unref?.()
 	}
 
 	/** Whether the socket is open. */
@@ -257,7 +283,7 @@ export default class Client {
 	}
 
 	/**
-	 * Close the socket.
+	 * Close the socket, after sending what was emitted before.
 	 *
 	 * @param {boolean} [noReconnect] `true` stops the auto-reconnect.
 	 * @param {string} [reason] Close reason sent to the server, up to 123
@@ -266,6 +292,7 @@ export default class Client {
 	disconnect(noReconnect, reason = 'client disconnect') {
 		assertCloseReason(reason)
 		if (noReconnect) this.#reconnect = false
+		this.#send()
 		if (this.#io) this.#io.close(1000, reason)
 		// Between retries there's no connection whose close would clean up.
 		else if (noReconnect) this.#shutdown()
@@ -365,7 +392,7 @@ export default class Client {
 	 * @param {K} key
 	 * @param {(
 	 * 	v: EventValue<ClientEvents, K>,
-	 * 	reply?: (v: EventValue<ClientReplies, K>) => void,
+	 * 	reply: (v?: EventValue<ClientReplies, K>) => void,
 	 * ) => void} value
 	 * @param {ListenOptions} [options]
 	 * @returns {() => void}
@@ -399,13 +426,13 @@ export default class Client {
 	 * Move the longest prefix of the queue that fits the request-line
 	 * budget into the connect URL, so it dispatches on connect; the rest
 	 * is sent once the socket opens. Stops at the first message that
-	 * doesn't fit, to keep order. Off after a failed attempt that carried
+	 * doesn't fit, to keep order. Only with the `pack` option, and off after a failed attempt that carried
 	 * packed messages. Returns the packed messages.
 	 *
 	 * @param {URL} url
 	 */
 	#pack(url) {
-		if (this.#packFailed) return []
+		if (!this.options.pack || this.#packFailed) return []
 		const messages = this.#messages
 		// Form-encoding works per character and yields ASCII, so encoded
 		// lengths add up and equal bytes. `search` always holds `connid`.
@@ -503,6 +530,7 @@ export default class Client {
 	}
 
 	#dispatch(d) {
+		const io = this.#io
 		for (const e of d) {
 			const listeners = this.#listeners[e[0]]
 			if (!listeners) continue
@@ -515,10 +543,12 @@ export default class Client {
 							)
 						}
 						replied = true
-
+						// Another connection counts its ids anew: there it would answer
+						// something else.
+						if (this.#io !== io) return
 						this.#queue([PROTOCOL_KEY, [e[2], args]])
 					}
-				: undefined
+				: noop
 			for (const fn of listeners) {
 				try {
 					fn(e[1], reply)

@@ -130,7 +130,9 @@ describe('Server.cacheMessages', () => {
 	it('returns a complete unmasked text frame of the JSON batch', () => {
 		const s = new Server()
 		const json = '[["k","v"]]'
-		const wire = Buffer.concat(s.cacheMessages([['k', 'v']]))
+		const frames = s.cacheMessages([['k', 'v']])
+		assert.equal(frames?.length, 1, 'one buffer, so one write per socket')
+		const wire = Buffer.concat(frames)
 		// FIN + text opcode, then the 7-bit length with no mask bit.
 		assert.equal(wire[0], 0x81)
 		assert.equal(wire[1], json.length)

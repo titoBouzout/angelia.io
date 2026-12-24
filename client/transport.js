@@ -14,6 +14,7 @@
  * @typedef {{
  * 	send: (text: string) => void
  * 	close: (code: number, reason: string) => void
+ * 	check: () => void
  * }} Connection
  *
  * @typedef {{
@@ -23,6 +24,12 @@
  */
 
 import { TIMEOUT_MS } from '../shared/protocol.js'
+
+/** How long a server asked whether it's there has to answer. */
+const CHECK_MS = 5000
+
+/** Close code of a connection that ended without a close frame. */
+const ABNORMAL_CLOSURE = 1006
 
 /**
  * The Client only opens a connection after the previous one closed, so
@@ -48,9 +55,17 @@ export function workerTransport() {
 		)
 		const spawned = new Worker(url)
 		URL.revokeObjectURL(url)
-		// E.g. blocked by a Content Security Policy: say so instead of
-		// waiting silently for a connection that can't happen.
-		spawned.onerror = event => current?.onerror(event.message || event)
+		// E.g. blocked by a Content Security Policy. A worker that failed
+		// never says its connection closed, so this does.
+		spawned.onerror = event => {
+			if (worker !== spawned) return
+			const handlers = current
+			spawned.terminate()
+			worker = null
+			current = null
+			handlers?.onerror(event.message || event)
+			handlers?.onclose(ABNORMAL_CLOSURE)
+		}
 		spawned.onmessage = ({ data }) => {
 			const handlers = current
 			if (!handlers) return
@@ -77,6 +92,7 @@ export function workerTransport() {
 			return {
 				send: text => live.postMessage(text),
 				close: (code, reason) => live.postMessage(['close', code, reason]),
+				check: () => live.postMessage(['check', CHECK_MS]),
 			}
 		},
 		terminate() {
@@ -101,6 +117,8 @@ function workerMain(scope) {
 	let ws = null
 	/** @type {ReturnType<typeof setInterval> | undefined} */
 	let heartbeat
+	/** @type {ReturnType<typeof setTimeout> | undefined} */
+	let checking
 	let received = 0
 	let sent = 0
 
@@ -108,7 +126,17 @@ function workerMain(scope) {
 	const closed = code => {
 		ws = null
 		clearInterval(heartbeat)
+		clearTimeout(checking)
+		checking = undefined
 		scope.postMessage(['close', code])
+	}
+
+	// A dead connection never finishes the closing handshake: don't wait for it.
+	const abandon = () => {
+		const socket = /** @type {WebSocket} */ (ws)
+		socket.onmessage = socket.onclose = null
+		closed(1006)
+		socket.close()
 	}
 
 	/** @param {number} timeout */
@@ -117,10 +145,7 @@ function workerMain(scope) {
 			const socket = /** @type {WebSocket} */ (ws)
 			const now = Date.now()
 			if (now - received > timeout) {
-				// A dead connection never finishes the closing handshake: don't wait for it.
-				socket.onmessage = socket.onclose = null
-				closed(1006)
-				socket.close()
+				abandon()
 			} else if (now - Math.min(received, sent) > timeout / 2 - 5000) {
 				// Either way: the server times out a client that only listens.
 				sent = now
@@ -150,8 +175,15 @@ function workerMain(scope) {
 			socket.onclose = e => closed(e.code)
 			socket.onmessage = e => {
 				received = Date.now()
+				clearTimeout(checking)
+				checking = undefined
 				if (e.data !== '') scope.postMessage(e.data)
 			}
+		} else if (type === 'check') {
+			if (ws?.readyState !== WebSocket.OPEN || checking !== undefined) return
+			sent = Date.now()
+			ws.send('')
+			checking = setTimeout(abandon, data[1])
 		} else if (type === 'close') {
 			const [, code, reason] = data
 			try {

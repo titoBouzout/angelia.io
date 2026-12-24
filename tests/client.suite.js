@@ -1,7 +1,8 @@
 /**
  * The Client in real browsers, where it runs its WebSocket in a Web
- * Worker. Every test runs in each browser Playwright has installed
- * (`npx playwright install chromium firefox`); missing ones are skipped.
+ * Worker. A test file per browser runs these, so they run side by side;
+ * one Playwright hasn't installed (`npx playwright install chromium
+ * firefox`) is skipped.
  */
 import { after, before, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
@@ -13,7 +14,6 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { build } from 'esbuild'
-import { chromium, firefox } from 'playwright'
 
 import { Server, bootServer, freePort, waitFor } from './helpers.js'
 import { TIMEOUT_MS } from '../shared/protocol.js'
@@ -72,7 +72,7 @@ async function minifiedClient() {
 }
 
 /** Serves the test page and the client sources, nothing else. */
-async function bootPageServer() {
+export async function bootPageServer() {
 	const minified = await minifiedClient()
 	const files = [
 		'/client/index.js',
@@ -139,83 +139,10 @@ async function bootRecording(port = 0) {
 	return { s, port: s.port, urls, batches }
 }
 
-const sleep = ms => new Promise(r => setTimeout(r, ms))
+export const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-// Firefox reloads a page holding a socket instead of caching it, and
-// only full Chromium caches pages, with Playwright's switch against it off.
-const caching = {
-	channel: 'chromium',
-	ignoreDefaultArgs: ['--disable-back-forward-cache'],
-}
-
-describe('client in a page kept in the back/forward cache', { skip: !existsSync(chromium.executablePath()) && 'browser not installed' }, () => {
-	/** @type {Awaited<ReturnType<typeof bootPageServer>>} */
-	let pageServer
-	/** @type {import('playwright').Browser} */
-	let browser
-	before(async () => {
-		pageServer = await bootPageServer()
-		browser = await chromium.launch(caching)
-	})
-	after(async () => {
-		await browser?.close()
-		pageServer?.close()
-	})
-
-	/** A page with a connected client, navigated away from. */
-	const leave = async url => {
-		const page = await browser.newPage()
-		page.on('pageerror', err => console.error('[cached page]', err))
-		await page.goto(pageServer.url)
-		await page.waitForFunction(() => window.Client)
-		await page.evaluate(url => {
-			addEventListener('pageshow', e => (window.restored = e.persisted))
-			window.make(url)
-		}, url)
-		await page.waitForFunction(() => window.client.connected)
-		await page.goto(pageServer.url + 'elsewhere')
-		return page
-	}
-	/** Goes back to a page that must come from the cache, and checks it works. */
-	const restored = async (page, s) => {
-		await page.evaluate(() => history.back())
-		await page.waitForFunction(() => window.restored === true)
-		await page.waitForFunction(() => window.client.connected)
-		s.server.events.shout = (_sock, data, reply) => reply(data.toUpperCase())
-		assert.equal(await page.evaluate(() => window.client.request('shout', 'hi')), 'HI')
-		assert.deepEqual(await page.evaluate(() => window.log), ['connect', 'disconnect', 'reconnect'])
-		assert.equal(s.server.sockets.size, 1)
-	}
-
-	it('holds its connection while cached, and reconnects as it is restored', async () => {
-		const s = await bootServer()
-		const page = await leave(s.baseUrl)
-		try {
-			await sleep(500)
-			assert.equal(s.server.sockets.size, 1, 'held while cached')
-			await restored(page, s)
-		} finally {
-			await page.close()
-			await s.stop()
-		}
-	})
-
-	it('is timed out by the server while cached, and reconnects as it is restored', async () => {
-		const s = await bootServer()
-		const page = await leave(s.baseUrl)
-		try {
-			for (const socket of s.server.sockets) socket.seen = s.server.now - (TIMEOUT_MS + 1)
-			s.server.sweep()
-			assert.equal(s.server.sockets.size, 0, 'timed out')
-			await restored(page, s)
-		} finally {
-			await page.close()
-			await s.stop()
-		}
-	})
-})
-
-for (const browserType of [chromium, firefox]) {
+/** @param {import('playwright').BrowserType} browserType */
+export function clientTests(browserType) {
 	const name = browserType.name()
 	const installed = existsSync(browserType.executablePath())
 
@@ -302,6 +229,12 @@ for (const browserType of [chromium, firefox]) {
 						await waitFor(() => errors.some(e => e.startsWith('[angelia.io] client'))),
 						`expected the client to report it, got ${JSON.stringify(errors)}`,
 					)
+					const message = await page.evaluate(() => {
+						const pending = window.client.request('never').catch(err => err.message)
+						window.client.disconnect(true)
+						return Promise.race([pending, new Promise(r => setTimeout(r, 1000, 'still pending'))])
+					})
+					assert.match(message, /^disconnected:/)
 				} finally {
 					await page.close()
 				}
@@ -481,15 +414,32 @@ for (const browserType of [chromium, firefox]) {
 				}
 			})
 
-			it('going online does nothing while connected', async () => {
+			it('going online keeps a connection that still answers', async () => {
 				const s = await bootServer()
 				const page = await open(s.baseUrl)
 				try {
 					await waitFor(() => s.server.sockets.size === 1)
 					await page.evaluate(() => dispatchEvent(new Event('online')))
-					await sleep(300)
+					// Past the time it gives the server to answer.
+					await sleep(5500)
 					assert.deepEqual(await page.evaluate(() => window.log), ['connect'])
 					assert.equal(s.server.served, 1)
+				} finally {
+					await page.close()
+					await s.stop()
+				}
+			})
+
+			it('going online gives up on a connection that died meanwhile', async () => {
+				const s = await bootServer()
+				const page = await open(s.baseUrl)
+				try {
+					await waitFor(() => s.server.sockets.size === 1)
+					const [sock] = s.server.sockets
+					// The connection stays open, as one the network dropped silently.
+					sock.write = () => {}
+					await page.evaluate(() => dispatchEvent(new Event('online')))
+					await page.waitForFunction(() => window.log.includes('reconnect'), null, { timeout: 12_000 })
 				} finally {
 					await page.close()
 					await s.stop()
@@ -658,7 +608,7 @@ for (const browserType of [chromium, firefox]) {
 				const page = await open(s.baseUrl)
 				try {
 					await page.evaluate(() =>
-						window.client.on('double', (v, reply) => reply?.(v * 2)),
+						window.client.on('double', (v, reply) => reply(v * 2)),
 					)
 					await waitFor(() => s.server.sockets.size === 1)
 					const [sock] = s.server.sockets
@@ -675,8 +625,8 @@ for (const browserType of [chromium, firefox]) {
 				try {
 					await page.evaluate(() =>
 						window.client.on('ask', (_data, reply) => {
-							reply?.('first')
-							reply?.('second')
+							reply('first')
+							reply('second')
 						}),
 					)
 					await waitFor(() => s.server.sockets.size === 1)
@@ -881,6 +831,29 @@ for (const browserType of [chromium, firefox]) {
 				}
 			})
 
+			it('leaves out reserved params, saying so', async () => {
+				const s = await bootServer()
+				const seen = []
+				s.server.events.hi = (_sock, v) => seen.push(v)
+				const page = await open()
+				/** @type {string[]} */
+				const errors = []
+				page.on('console', m => m.type() === 'error' && errors.push(m.text()))
+				try {
+					await page.evaluate(url => {
+						window.make(url, { pack: true, params: { m: 'mine' } })
+						window.client.emit('hi', 1)
+					}, s.baseUrl)
+					await waitFor(() => seen.length === 1)
+					assert.deepEqual(seen, [1])
+					assert.equal(s.server.messagesGarbage, 0)
+					assert.ok(errors.some(e => e.includes("param 'm' is reserved")))
+				} finally {
+					await page.close()
+					await s.stop()
+				}
+			})
+
 			it('accepts only ws:// and wss:// URLs', async () => {
 				const page = await open()
 				try {
@@ -952,6 +925,72 @@ for (const browserType of [chromium, firefox]) {
 		})
 
 		describe('disconnect and reconnect', () => {
+			it('sends what was emitted right before disconnect(true)', async () => {
+				const s = await bootServer()
+				const seen = []
+				s.server.events.bye = (_sock, v) => seen.push(v)
+				const page = await open(s.baseUrl)
+				try {
+					await waitFor(() => connected(page))
+					await page.evaluate(() => {
+						window.client.emit('bye', 1)
+						window.client.disconnect(true)
+					})
+					await waitFor(() => s.server.sockets.size === 0)
+					assert.deepEqual(seen, [1])
+				} finally {
+					await page.close()
+					await s.stop()
+				}
+			})
+
+			it('a reply held across a reconnect answers nothing on the new connection', async () => {
+				const s = await bootServer()
+				const page = await open(s.baseUrl)
+				try {
+					await waitFor(() => s.server.sockets.size === 1)
+					await page.evaluate(() => {
+						window.client.on('ask', (_v, reply) => {
+							window.client.on('late', () => reply('stale'))
+						})
+						window.client.on('disconnect', () => setTimeout(() => window.client.connect()))
+					})
+					const [first] = s.server.sockets
+					first.request('ask', 1).catch(() => {})
+					await waitFor(() => first.messagesSent === 1)
+					await sleep(100)
+					first.disconnect()
+					await waitFor(() => s.server.served === 2 && s.server.sockets.size === 1)
+					const [second] = s.server.sockets
+					const answer = second.request('other', 2)
+					second.emit('late', 1)
+					assert.equal(await Promise.race([answer, sleep(300).then(() => 'nothing')]), 'nothing')
+				} finally {
+					await page.close()
+					await s.stop()
+				}
+			})
+
+			it('keeps trying after `params` throws', async () => {
+				const s = await bootServer()
+				const page = await open()
+				try {
+					await page.evaluate(url => {
+						let calls = 0
+						window.make(url, {
+							params: () => {
+								if (++calls === 1) throw new Error('not yet')
+								return {}
+							},
+						})
+					}, s.baseUrl)
+					assert.ok(await waitFor(() => s.server.served === 1, 200))
+				} finally {
+					await page.close()
+					await s.stop()
+				}
+			})
+
 			it('disconnect(true) closes for good', async () => {
 				const s = await bootServer()
 				let disconnects = 0
@@ -1256,12 +1295,52 @@ for (const browserType of [chromium, firefox]) {
 		})
 
 		describe('URL packing', () => {
+			it('without `pack`, sends over the socket, so a lost handshake repeats nothing', async () => {
+				const { s, port, urls, batches } = await bootRecording()
+				let losing = true
+				// The server's answer to the first attempt never gets back.
+				const proxy = createNetServer(conn => {
+					const upstream = connect(port, '127.0.0.1')
+					conn.on('error', () => upstream.destroy())
+					upstream.on('error', () => conn.destroy())
+					conn.pipe(upstream)
+					if (!losing) return void upstream.pipe(conn)
+					losing = false
+					upstream.once('data', () => {
+						conn.destroy()
+						upstream.destroy()
+					})
+				})
+				const proxyPort = await freePort()
+				await new Promise(resolve =>
+					proxy.listen(proxyPort, '127.0.0.1', () => resolve(undefined)),
+				)
+				const page = await open()
+				try {
+					await page.evaluate(url => {
+						window.make(url)
+						window.client.emit('m', 1)
+					}, `ws://127.0.0.1:${proxyPort}`)
+					await waitFor(() => urls.length === 1)
+					await sleep(200)
+					await page.evaluate(() => window.client.connect())
+					await waitFor(() => batches.length > 0)
+					await sleep(100)
+					assert.deepEqual(urls.map(packedIn), [[], []])
+					assert.deepEqual(batches, [[['m', 1]]])
+				} finally {
+					await page.close()
+					proxy.close()
+					await s.stop()
+				}
+			})
+
 			it('packs every pre-connect message into the URL when they fit', async () => {
 				const { s, port, urls, batches } = await bootRecording()
 				const page = await open()
 				try {
 					await page.evaluate(url => {
-						window.make(url)
+						window.make(url, { pack: true })
 						window.client.emit('m', 1)
 						window.client.emit('m', 2)
 						window.client.emit('m', 3)
@@ -1281,7 +1360,7 @@ for (const browserType of [chromium, firefox]) {
 				const page = await open()
 				try {
 					await page.evaluate(url => {
-						window.make(url)
+						window.make(url, { pack: true })
 						for (const n of [1, 2, 3]) window.client.emit('m', 'x'.repeat(3000) + n)
 						window.client.emit('m', 'small')
 					}, `ws://127.0.0.1:${port}`)
@@ -1306,7 +1385,7 @@ for (const browserType of [chromium, firefox]) {
 				const page = await open()
 				try {
 					await page.evaluate(url => {
-						window.make(url)
+						window.make(url, { pack: true })
 						window.client.emit('m', 'x'.repeat(9000))
 						window.client.emit('m', 'small')
 					}, `ws://127.0.0.1:${port}`)
@@ -1321,7 +1400,7 @@ for (const browserType of [chromium, firefox]) {
 
 			it('requeues packed messages after a failed connect, keeping order and callbacks', async () => {
 				const port = await freePort()
-				const page = await open(`ws://127.0.0.1:${port}`, { noConnect: true })
+				const page = await open(`ws://127.0.0.1:${port}`, { noConnect: true, pack: true })
 				/** @type {Awaited<ReturnType<typeof bootRecording>> | undefined} */
 				let recording
 				try {
@@ -1376,7 +1455,7 @@ for (const browserType of [chromium, firefox]) {
 				await new Promise(resolve =>
 					proxy.listen(proxyPort, '127.0.0.1', () => resolve(undefined)),
 				)
-				const page = await open(`ws://127.0.0.1:${proxyPort}`, { noConnect: true })
+				const page = await open(`ws://127.0.0.1:${proxyPort}`, { noConnect: true, pack: true })
 				try {
 					await page.evaluate(() => {
 						window.client.emit('m', 'a')

@@ -109,7 +109,7 @@ describe('integration: handshake + emit', () => {
 		/** @type {any} */
 		let received
 		s.server.events.greet = (sock, data, reply) => {
-			received = { sock, data, reply: !!reply }
+			received = { sock, data, reply: typeof reply }
 		}
 
 		client = await bootClient(s.url)
@@ -118,7 +118,7 @@ describe('integration: handshake + emit', () => {
 		await waitFor(() => received != null)
 		assert.ok(received, 'server.events.greet should have fired')
 		assert.equal(received.data, 'hello')
-		assert.equal(received.reply, false, 'no callback id sent')
+		assert.equal(received.reply, 'function', 'callable though none was asked for')
 	})
 })
 

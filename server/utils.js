@@ -12,11 +12,14 @@ const TEXT_FRAME = {
 
 /**
  * Frame `text` as a complete WebSocket text message, once, so the same
- * frame can be written to every recipient.
+ * frame can be written to every recipient. Header and payload share one
+ * buffer, so each recipient costs one write.
  *
  * @param {string} text
  */
-export const frame = text => Sender.frame(Buffer.from(text), TEXT_FRAME)
+export const frame = text => [
+	Buffer.concat(Sender.frame(Buffer.from(text), TEXT_FRAME)),
+]
 
 export const stringify = JSON.stringify
 

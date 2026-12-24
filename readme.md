@@ -72,13 +72,15 @@ socket.on('gotIt', message => {
 | name              | kind    | default     | description                                                                                                   |
 | ----------------- | ------- | ----------- | ------------------------------------------------------------------------------------------------------------- |
 | `hostname`        | String  | `127.0.0.1` | the hostname (interface) to bind to                                                                           |
-| `port`            | Number  | 3001        | the TCP port to listen on; `0` lets the OS pick one, read it from `Server.port` after `listen()`              |
+| `port`            | Number  | 3001        | the TCP port to listen on; `0` lets the OS pick one, read it from `Server.port` after `listen()`; an invalid one rejects |
 | `path`            | String  | `/angelia`  | the WebSocket path; clients connect to it by putting it in their `url`                                        |
 | `maxMessageSize`  | Number  | 5           | max size of a single incoming message, in megabytes                                                           |
+| `maxBufferedAmount` | Number | 64          | megabytes a client may leave unread before the server drops it, with code 1006 and reason `slow reader`           |
+| `verify`          | Function | undefined  | `({ headers, url }) => boolean`, or a promise of it: whether to accept a connection, asked before it opens; refused with a 403 |
 | `skipUTF8Validation` | Boolean | true     | skip UTF-8 validation of incoming frames; pass `false` to close connections that send invalid UTF-8           |
 | `cert`            | String  | undefined   | path to a PEM-encoded TLS certificate file. With `privKey`, the server speaks `wss://`; otherwise `ws://`      |
 | `privKey`         | String  | undefined   | path to the PEM-encoded private key file                                                                      |
-| `trustProxy`      | Boolean | false       | read client IP from `X-Forwarded-For` on the upgrade request (spoofable without a trusted proxy)              |
+| `trustProxy`      | Boolean \| Number | false | how many trusted proxies are in front, each appending to `X-Forwarded-For`, to read the client IP from it; `true` is one. More than there are makes it spoofable |
 | `watch`           | Boolean | false       | watch the parent directories of `cert` / `privKey` and call `reloadCerts()` on change (Let's Encrypt renewal) |
 | `watchDebounceMs` | Number  | 1000        | how long to wait after a watcher event before reloading, so cert + key written together reload once          |
 
@@ -95,6 +97,17 @@ await Server.listen({
 	privKey: '/etc/letsencrypt/live/example.com/privkey.pem',
 	// Auto-reload on Let's Encrypt renewal (off by default)
 	watch: true,
+})
+```
+
+### Who may connect
+
+A browser sends a site's cookies whichever page opens the WebSocket, so
+if yours sign people in, accept only your own pages:
+
+```js
+await Server.listen({
+	verify: ({ headers }) => headers.origin === 'https://example.com',
 })
 ```
 
@@ -160,7 +173,7 @@ The `socket` object is given to you by a listener
 | `request(key, [value])`        | Function | emits and returns a promise for the client's reply, rejected with an Error whose message starts with `disconnected:` if the socket closes first; without a value the listener gets `null` |
 | `emit(key, [value, callback])` | Function | emits to client; with a callback, returns a promise for its result, rejected with an Error whose message starts with `disconnected:` if the socket closes first                                                                                                                                                                                                              |
 | `send(message)` | Function | sends a `Message` to the client |
-| `disconnect([noReconnect, reason])` | Function | closes the WebSocket, pass `true` to prevent re-connections; `reason` (up to 123 bytes) is sent to the client                                                                                                              |
+| `disconnect([noReconnect, reason])` | Function | sends what was emitted before and closes the WebSocket; nothing the client sends runs after. Pass `true` to prevent re-connections; `reason` (up to 123 bytes) is sent to the client                                                                                                              |
 
 ### `Message`
 
@@ -213,8 +226,15 @@ methods the name of the things you want to listen to. Then add the
 class to the listeners as `Server.on(MyClass)` and you are done.
 
 On user defined listeners, the listener receives three things as sent
-by the client: `socket`, `data` and a `callback`; Example:
-`class FancyChat { typing(socket, data, callback?) { console.log(socket, data) }}`.
+by the client: `socket`, `data` and a `reply` function; Example:
+`class FancyChat { typing(socket, data, reply) { console.log(socket, data) }}`.
+`reply` is always there to call, and does nothing when the client didn't
+ask for one.
+
+What a listener or a room's hook throws goes to the `error` event below,
+so one client's message can't take down the server, and the messages after
+it still run. An `async` listener's rejection is Node's
+`unhandledRejection`, as any promise's.
 
 #### Restricting which methods become listeners
 
@@ -283,6 +303,7 @@ the right one by name.
 | `disconnect(socket, code, reason)` | when a socket gets disconnected, with the WebSocket close code and reason (1006 and `''` when the connection just dropped)                                                                                                                |
 | `timeout(socket, delay)`     | when we are about to disconnect a timedout socket, gives the delay in milliseconds                                                                |
 | `garbage(socket, data)`      | when the client sends a message with no listener, a malformed one, or one named after a predefined event                                         |
+| `error(error, socket)`       | when a listener, a room's hook, a reply's callback or encoding a message throws, with the socket it was for, if any; logged when nothing listens |
 | `incoming(socket, messages)` | for debugging: ref to array of incoming messages received before dispatching to listeners                                                         |
 | `outgoing(socket, messages)` | for debugging: ref to array of outgoing messages before sending to socket; changing a `Message`'s tuple here never changes what is sent           |
 
@@ -318,7 +339,7 @@ worker's socket events through the main thread, so it gains less.
 
 The worker is built from a `blob:` URL so the package needs no extra
 file; a Content Security Policy has to allow `worker-src blob:`, or the
-client logs that its worker was blocked and never connects.
+client logs that its worker was blocked each time it tries to connect.
 Constructing a `Client` where there is no `Worker` throws.
 
 ### `Client` API
@@ -329,7 +350,7 @@ The client API is similar to regular event handling
 | ------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `connected`                    | Boolean  | `true` when the socket is connected else `false`; read-only                                                                                                |
 | `connect()`                    | Function | connects to the server, it auto-connects on disconnection                                                                                                  |
-| `disconnect([noReconnect, reason])` | Function | disconnects from the server, pass `true` to prevent re-connections; `reason` (up to 123 bytes) is sent to the server                                  |
+| `disconnect([noReconnect, reason])` | Function | sends what was emitted before and disconnects from the server, pass `true` to prevent re-connections; `reason` (up to 123 bytes) is sent to the server                                  |
 | `on(key, callback, [{ signal }])` | Function | listens for an event, returns an `off` function to stop listening; aborting `signal` does the same                                                   |
 | `emit(key, [value, callback])` | Function | emits data to the server; with a callback, returns a promise for its result, rejected with an Error whose message starts with `reconnecting:` if the connection drops first, or an Error whose message starts with `disconnected:` after `disconnect(true)` |
 | `request(key, [value])`        | Function | emits and returns a promise for the server's reply, rejected like `emit`'s; without a value the handler gets `null`                                       |
@@ -349,13 +370,17 @@ Don't give server events these names: a server `emit` named `connect`,
 
 #### Messages sent before connecting
 
-Messages emitted before the first connection opens ride on the connect
-URL (as many as fit, in order) and are dispatched as soon as the
-server accepts the socket; the rest follow over the socket. Packing
-keeps the handshake's request line within nginx's default 8 KB header
+Messages emitted before the first connection opens wait for it. With the
+`pack: true` option they ride on the connect URL instead (as many as fit,
+in order), a round trip sooner, and are dispatched as soon as the server
+accepts the socket; the rest follow over the socket. Packing keeps the handshake's request line within nginx's default 8 KB header
 buffer. If that connection fails, they are queued again and later
 attempts send everything over the socket, in case the URL itself was
-rejected. Packed messages show up in proxy and server access logs.
+rejected; the server may have taken them already, so pack only what may be
+handled twice. Packed messages show up in proxy and server access logs.
+
+The params `m` and `connid` are the client's own; yours by those names are
+left out, with an error logged.
 
 #### Reconnect behavior
 
@@ -372,12 +397,16 @@ message to a server it hasn't heard from or written to for
 connection silent for over 60s for dead and reconnects. The server drops
 a socket it hasn't heard from for as long. These times are fixed.
 
-Going `online` reconnects at once if the client isn't connected, and does
-nothing if it is.
+Going `online` reconnects at once if the client isn't connected. If it is,
+it asks the server for an answer, and reconnects when none comes within
+seconds, as a network switch leaves connections dead without a word.
 
 A page Chromium keeps in its back/forward cache holds its connection
 open, unanswering, until the server times it out or the page is
 restored; either way the client reconnects as it is restored.
+
+A `reply` held across a reconnect is dropped: the server's request it was
+for was rejected as its connection closed.
 
 On reconnect, any messages still queued for send are dropped, and
 pending reply promises (from `request`, or `emit` with a callback)
@@ -594,7 +623,7 @@ class Chat {
 	}
 	theMessage(socket, data, reply) {
 		// data: string
-		reply?.(data.toUpperCase()) // reply arg: string (from ServerReplies)
+		reply(data.toUpperCase()) // reply arg: string (from ServerReplies)
 	}
 }
 Server.on(Chat)
@@ -612,7 +641,8 @@ const length = await client.emit('theMessage', 'hi', r => r.length)
 client.on('gotIt', msg => msg.toUpperCase()) // msg: string
 ```
 
-Only declare the keys you care about — undeclared keys stay `any`.
+An interface left empty accepts any key; once it declares one, only the
+keys it declares.
 Extra methods on listener classes (helpers, predefined events like
 `connect` / `disconnect`) are allowed alongside event handlers.
 

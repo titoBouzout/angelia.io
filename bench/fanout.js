@@ -23,6 +23,12 @@ const median = values => {
 	return sorted[Math.floor(sorted.length / 2)]
 }
 
+/** The payload of a server frame, past its header. */
+function payloadOf(frame) {
+	const length = frame[1]
+	return frame.subarray(length === 127 ? 10 : length === 126 ? 4 : 2)
+}
+
 /** Swap `Socket.write` for the variant under test; `sendFrame` is the real one. */
 function install(Socket, variant) {
 	if (variant === 'sendFrame') return
@@ -30,7 +36,7 @@ function install(Socket, variant) {
 		if (this.io.readyState !== WebSocket.OPEN) return
 		if (variant === 'send') {
 			// What `ws.send()` gets: the payload, framed again per socket.
-			this.io.send(chunks.length > 1 ? chunks[1] : '', { binary: false })
+			this.io.send(payloadOf(chunks[0]), { binary: false })
 		} else {
 			const tcp = this.io._socket
 			tcp.cork()

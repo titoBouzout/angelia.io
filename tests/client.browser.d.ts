@@ -1,4 +1,4 @@
-// Globals the browser test page (`PAGE` in client.browser.test.js) and
+// Globals the browser test page (`PAGE` in client.suite.js) and
 // the tests themselves define on `window`.
 type TestClient = import('../client/index.js').default
 

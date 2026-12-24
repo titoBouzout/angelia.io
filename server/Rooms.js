@@ -1,5 +1,6 @@
 import { parent } from './constants.js'
 import { Emitter } from './Emitter.js'
+import { deleteIfEmpty } from './Room.js'
 
 /** @import { Room } from './Room.js' */
 /** @import { Socket } from './Socket.js' */
@@ -61,6 +62,8 @@ export class Rooms extends Emitter {
 			}
 		}
 		room.join(socket)
+		// `onCreate` may have closed the socket, which then joins nothing.
+		deleteIfEmpty(room, socket)
 	}
 
 	/**

@@ -58,18 +58,31 @@ export class Room extends Emitter {
 		socket.rooms.delete(this)
 		const list = this[parent]
 		if (list && !inList(socket, list)) list.sockets.delete(socket)
-		this.onLeave(socket)
-		if (list && !this.persistent && this.sockets.size === 0) {
-			list.rooms.delete(this.id)
-			this.onDelete(socket)
-			// Joins through a kept reference no longer reach this list.
-			this[parent] = undefined
+		try {
+			this.onLeave(socket)
+		} finally {
+			deleteIfEmpty(this, socket)
 		}
 	}
 }
 
 /** Keep the room in its `Rooms` list when its last socket leaves. */
 Room.prototype.persistent = false
+
+/**
+ * Take an empty room off its `Rooms` list, unless it's `persistent`.
+ *
+ * @param {Room} room
+ * @param {Socket} socket The one that left it empty
+ */
+export function deleteIfEmpty(room, socket) {
+	const list = room[parent]
+	if (!list || room.persistent || room.sockets.size) return
+	list.rooms.delete(room.id)
+	// Detached first: `onDelete` runs once, and joins through a kept reference stay off the list.
+	room[parent] = undefined
+	room.onDelete(socket)
+}
 
 /**
  * Whether `socket` is still in another room of `list`. Walks the

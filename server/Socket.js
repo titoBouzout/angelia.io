@@ -4,6 +4,7 @@ import {
 	assertCloseReason,
 } from '../shared/protocol.js'
 
+import { MEGABYTE } from './constants.js'
 import {
 	frame,
 	inspect,
@@ -26,8 +27,28 @@ const PONG = frame('')
 // Rejection message for replies the client can no longer send.
 const DISCONNECTED = 'disconnected: the socket closed before the client replied'
 
-// Marks a reply promise as handled; shared so no closure is made per call.
+// Marks a reply promise as handled, and is the `reply` of a message that asked
+// for none; shared so no closure is made per call.
 const ignore = () => {}
+
+// Close code for a connection that ended without a close frame, which is
+// what `terminate()` does.
+const ABNORMAL_CLOSURE = 1006
+
+/** Reason the `disconnect` hook gets for a client that reads too slowly. */
+const SLOW_READER = 'slow reader'
+
+/**
+ * End a connection without a closing handshake, cleaning up now rather
+ * than on the close event.
+ *
+ * @param {Socket} socket
+ * @param {string} [reason] For the `disconnect` hook; the client gets none
+ */
+export function drop(socket, reason = '') {
+	socket.io.terminate()
+	socket.onclose(ABNORMAL_CLOSURE, reason)
+}
 
 /** `request()`'s callback: resolve with the reply as it is. */
 const settle = reply => reply
@@ -64,7 +85,7 @@ export class Socket {
 		this.io = io
 
 		const headers = request.headers
-		/** Client IP; from `X-Forwarded-For` when `trustProxy` is on. */
+		/** Client IP; from `X-Forwarded-For` when `trustProxy` is set. */
 		this.ip = clientIp(request, server.trustProxy)
 		this.userAgent = headers['user-agent'] || ''
 		/** The connect URL's query params, including `connid`. */
@@ -167,7 +188,7 @@ export class Socket {
 	}
 
 	/**
-	 * Close the connection.
+	 * Close the connection, after sending what was emitted before.
 	 *
 	 * @param {boolean} [noReconnect] Pass `true` to also tell the client
 	 *   not to reconnect.
@@ -176,6 +197,7 @@ export class Socket {
 	 */
 	disconnect(noReconnect, reason = 'server disconnect') {
 		assertCloseReason(reason)
+		if (this.messages.length) this.processQueue()
 		if (noReconnect) {
 			this.write(DISCONNECT)
 		}
@@ -196,9 +218,12 @@ export class Socket {
 
 	/** @internal @param {Buffer} raw */
 	onmessage = raw => {
+		// ws still delivers what arrives before the closing handshake ends.
+		if (this.closed) return
 		this.seen = this.server.now
 		if (raw.length === 0) {
-			this.write(PONG)
+			// Bytes still on their way already show the client we're here.
+			if (!this.io.bufferedAmount) this.write(PONG)
 			return
 		}
 
@@ -233,10 +258,14 @@ export class Socket {
 
 		// Leaving deletes the room from this.rooms; Set iteration allows that.
 		for (const room of this.rooms) {
-			room.leave(this)
+			try {
+				room.leave(this)
+			} catch (error) {
+				this.server.report(error, this)
+			}
 		}
 
-		this.server.hooks.disconnect?.(this, code, reason.toString())
+		this.server.fire('disconnect', this, code, reason.toString())
 	}
 
 	/** @internal @param {Error} err */
@@ -268,7 +297,15 @@ export class Socket {
 			return [id, promise]
 		}
 		this.callbacks.set(id, {
-			fire: args => resolve(c(...args)),
+			fire: args => {
+				// The client picks `args`, so what they make the callback throw stays here.
+				try {
+					resolve(c(...args))
+				} catch (error) {
+					reject(error)
+					this.server.report(error, this)
+				}
+			},
 			cancel: reject,
 		})
 		return [id, promise]
@@ -306,8 +343,9 @@ export class Socket {
 
 	/**
 	 * @internal Route an array of parsed messages through the registered event
-	 * handlers. `events` only holds client-callable handlers, so a lookup
-	 * miss is the whole validation a key needs.
+	 * handlers. `events` only holds client-callable handlers, so past its
+	 * type a key needs no validation but the lookup. Stops once the socket
+	 * is closed; a handler that throws doesn't stop the messages after it.
 	 *
 	 * @param {unknown[]} messages
 	 */
@@ -315,19 +353,18 @@ export class Socket {
 		this.server.messagesReceived += messages.length
 		this.messagesReceived += messages.length
 
-		this.server.hooks.incoming?.(this, messages)
+		if (!this.server.fire('incoming', this, messages)) return
 		let handler
 		for (const m of messages) {
+			if (this.closed) return
 			if (!isArray(m)) {
 				this.garbage(m)
 			} else if (m[0] === PROTOCOL_KEY) {
 				if (!this.oncallback(m[1])) this.garbage(m)
-			} else if ((handler = this.server.events[m[0]])) {
+			} else if (isKey(m[0]) && (handler = this.server.events[m[0]])) {
 				let replied = false
-				handler(
-					this,
-					m[1],
-					m[2]
+				const reply = m[2]
+
 						? (...v) => {
 								if (replied) {
 									console.error(
@@ -338,8 +375,12 @@ export class Socket {
 								replied = true
 								this.emit(PROTOCOL_KEY, [m[2], v])
 							}
-						: undefined,
-				)
+						: ignore
+				try {
+					handler(this, m[1], reply)
+				} catch (error) {
+					this.server.report(error, this)
+				}
 			} else {
 				this.garbage(m)
 			}
@@ -349,7 +390,7 @@ export class Socket {
 	/** @internal @param {unknown} m */
 	garbage(m) {
 		this.server.messagesGarbage++
-		this.server.hooks.garbage?.(this, m)
+		this.server.fire('garbage', this, m)
 	}
 
 	/** @internal */
@@ -360,15 +401,18 @@ export class Socket {
 		this.messages = []
 		if (this.io.readyState !== WebSocket.OPEN) return
 
-		this.server.hooks.outgoing?.(this, messages)
+		this.server.fire('outgoing', this, messages)
+		const frames = this.server.cacheMessages(messages, this)
+		if (!frames) return
 		this.server.messagesSent += messages.length
 		this.messagesSent += messages.length
-		this.write(this.server.cacheMessages(messages))
+		this.write(frames)
 	}
 
 	/**
 	 * @internal Write a pre-built frame (see `utils.frame`); dropped once the socket
-	 * is closing. Goes through ws's frame writer instead of `send()`, which
+	 * is closing. A client too far behind in reading is dropped, or what it
+	 * doesn't read would pile up in memory. Goes through ws's frame writer instead of `send()`, which
 	 * would re-frame per socket. Safe because the server never enables
 	 * permessage-deflate nor sends Blobs, the only states that make ws queue.
 	 *
@@ -376,6 +420,10 @@ export class Socket {
 	 */
 	write(chunks) {
 		if (this.io.readyState !== WebSocket.OPEN) return
+		if (this.io.bufferedAmount > this.server.maxBufferedAmount * MEGABYTE) {
+			drop(this, SLOW_READER)
+			return
+		}
 		let bytes = 0
 		for (const chunk of chunks) bytes += chunk.length
 		this.server.bytesSent += bytes
@@ -417,17 +465,27 @@ export class Socket {
 }
 
 /**
- * Client IP. Prefers `X-Forwarded-For` when `trustProxy` is on,
- * otherwise the TCP peer address, without any `::ffff:` prefix.
+ * Whether a parsed key can name an event. Anything else could throw as it
+ * is turned into a property name.
+ *
+ * @param {unknown} key
+ * @returns {key is string | number}
+ */
+const isKey = key => typeof key === 'string' || typeof key === 'number'
+
+/**
+ * Client IP, without any `::ffff:` prefix. Each trusted proxy appends the
+ * address it was reached from to `X-Forwarded-For`, so the client's is that
+ * many entries from the end; those before it are the client's own claims.
  *
  * @param {import('node:http').IncomingMessage} request
- * @param {boolean} trustProxy
+ * @param {boolean | number} trustProxy
  */
 function clientIp(request, trustProxy) {
 	const forwarded = request.headers['x-forwarded-for']
 	const ip =
 		(trustProxy && typeof forwarded === 'string'
-			? forwarded.split(',')[0].trim()
+			? forwarded.split(',').at(-Number(trustProxy))?.trim()
 			: '') ||
 		request.socket.remoteAddress ||
 		''

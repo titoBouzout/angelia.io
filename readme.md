@@ -80,7 +80,7 @@ socket.on('gotIt', message => {
 | `skipUTF8Validation` | Boolean | true     | skip UTF-8 validation of incoming frames; pass `false` to close connections that send invalid UTF-8           |
 | `cert`            | String  | undefined   | path to a PEM-encoded TLS certificate file. With `privKey`, the server speaks `wss://`; otherwise `ws://`      |
 | `privKey`         | String  | undefined   | path to the PEM-encoded private key file                                                                      |
-| `trustProxy`      | Boolean \| Number | false | how many trusted proxies are in front, each appending to `X-Forwarded-For`, to read the client IP from it; `true` is one. More than there are makes it spoofable |
+| `trustProxy`      | Boolean \| Number | false | how many trusted proxies are in front, each appending to `X-Forwarded-For`, to read the client IP from it; `true` is one. More than there are makes it spoofable; anything else rejects |
 | `watch`           | Boolean | false       | watch the parent directories of `cert` / `privKey` and call `reloadCerts()` on change (Let's Encrypt renewal) |
 | `watchDebounceMs` | Number  | 1000        | how long to wait after a watcher event before reloading, so cert + key written together reload once          |
 
@@ -233,8 +233,8 @@ ask for one.
 
 What a listener or a room's hook throws goes to the `error` event below,
 so one client's message can't take down the server, and the messages after
-it still run. An `async` listener's rejection is Node's
-`unhandledRejection`, as any promise's.
+it still run, as do the other classes listening to the same event. What an
+`async` listener rejects with goes there too.
 
 #### Restricting which methods become listeners
 
@@ -303,7 +303,7 @@ the right one by name.
 | `disconnect(socket, code, reason)` | when a socket gets disconnected, with the WebSocket close code and reason (1006 and `''` when the connection just dropped)                                                                                                                |
 | `timeout(socket, delay)`     | when we are about to disconnect a timedout socket, gives the delay in milliseconds                                                                |
 | `garbage(socket, data)`      | when the client sends a message with no listener, a malformed one, or one named after a predefined event                                         |
-| `error(error, socket)`       | when a listener, a room's hook, a reply's callback or encoding a message throws, with the socket it was for, if any; logged when nothing listens |
+| `error(error, socket)`       | when a listener or a reply's callback throws or rejects, or a room's hook or encoding a message throws, with the socket it was for, if any; logged when nothing listens |
 | `incoming(socket, messages)` | for debugging: ref to array of incoming messages received before dispatching to listeners                                                         |
 | `outgoing(socket, messages)` | for debugging: ref to array of outgoing messages before sending to socket; changing a `Message`'s tuple here never changes what is sent           |
 
@@ -399,7 +399,8 @@ a socket it hasn't heard from for as long. These times are fixed.
 
 Going `online` reconnects at once if the client isn't connected. If it is,
 it asks the server for an answer, and reconnects when none comes within
-seconds, as a network switch leaves connections dead without a word.
+seconds, as a network switch leaves connections dead without a word. A
+message still arriving by then is no answer yet, however big.
 
 A page Chromium keeps in its back/forward cache holds its connection
 open, unanswering, until the server times it out or the page is

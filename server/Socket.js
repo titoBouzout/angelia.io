@@ -300,7 +300,9 @@ export class Socket {
 			fire: args => {
 				// The client picks `args`, so what they make the callback throw stays here.
 				try {
-					resolve(c(...args))
+					const result = c(...args)
+					resolve(result)
+					this.server.watch(result, this)
 				} catch (error) {
 					reject(error)
 					this.server.report(error, this)
@@ -376,11 +378,7 @@ export class Socket {
 								this.emit(PROTOCOL_KEY, [m[2], v])
 							}
 						: ignore
-				try {
-					handler(this, m[1], reply)
-				} catch (error) {
-					this.server.report(error, this)
-				}
+				this.server.run(handler, this, m[1], reply)
 			} else {
 				this.garbage(m)
 			}

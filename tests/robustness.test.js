@@ -82,6 +82,47 @@ describe('a failing handler', () => {
 		assert.match(logged[1], /`error` listener failed/)
 	})
 
+	it('that is async is reported too, as is an async reply callback', async () => {
+		s.server.events.later = async () => {
+			throw new Error('later')
+		}
+		const a = await join()
+		const asked = a.socket.emit('ask', 1, async () => {
+			throw new Error('answered')
+		})
+		a.send([['later'], ['', [1, [1]]]])
+		await assert.rejects(asked, /answered/)
+		await waitFor(() => failures.length === 2)
+		assert.deepEqual(failures.map(({ error, socket }) => [error.message, socket]), [['later', a.socket], ['answered', a.socket]])
+	})
+
+	it('does not keep the other classes listening to the event from running', async () => {
+		const ran = []
+		s.server.on(class {
+			both() {
+				throw new Error('first')
+			}
+			disconnect() {
+				throw new Error('first')
+			}
+		})
+		s.server.on(class {
+			both() {
+				ran.push('both')
+			}
+			disconnect() {
+				ran.push('disconnect')
+			}
+		})
+		const a = await join()
+		a.send([['both']])
+		await waitFor(() => ran.length === 1)
+		a.ws.close()
+		await waitFor(() => ran.length === 2)
+		assert.deepEqual(ran, ['both', 'disconnect'])
+		assert.equal(failures.length, 2)
+	})
+
 	it('of connect keeps the packed messages from running', async () => {
 		const seen = []
 		s.server.events.m = () => seen.push(1)
@@ -328,6 +369,12 @@ describe('listen', () => {
 	it('rejects an invalid port', async () => {
 		for (const port of [70_000, -1, NaN]) {
 			await assert.rejects(new Server().listen({ port }), RangeError)
+		}
+	})
+
+	it('rejects a trustProxy that is no count', async () => {
+		for (const trustProxy of /** @type {any[]} */ (['yes', '1', -1, NaN, 0.5])) {
+			await assert.rejects(new Server().listen({ port: 0, trustProxy }), RangeError)
 		}
 	})
 

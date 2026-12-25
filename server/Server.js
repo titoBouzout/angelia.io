@@ -137,6 +137,14 @@ function register(registry, name, handler) {
 }
 
 /**
+ * Each listener `register` put under a name.
+ *
+ * @param {any} handler
+ * @returns {Function[]}
+ */
+const listenersOf = handler => handler.fns ?? [handler]
+
+/**
  * @param {import('node:http').IncomingMessage} request
  * @returns {ConnectRequest}
  */
@@ -282,6 +290,14 @@ export class Server extends Emitter {
 			)
 		}
 
+		// A count that is no count would read the entry a client made up.
+		const trustProxy = options.trustProxy ?? false
+		if (typeof trustProxy !== 'boolean' && !(Number.isInteger(trustProxy) && trustProxy >= 0)) {
+			throw new RangeError(
+				`listen() got trustProxy ${trustProxy}; it must be a boolean or how many proxies are in front.`,
+			)
+		}
+
 		// Read PEMs before mutating any state, so a failed read leaves
 		// the server untouched.
 		const pems =
@@ -305,7 +321,7 @@ export class Server extends Emitter {
 		this.maxBufferedAmount =
 			maxBufferedAmount > 0 ? maxBufferedAmount : DEFAULT_MAX_BUFFERED_AMOUNT_MB
 
-		this.trustProxy = options.trustProxy ?? false
+		this.trustProxy = trustProxy
 
 		// No plain-HTTP endpoints: everything but the upgrade is a 404.
 		/** @type {import('node:http').RequestListener} */
@@ -571,7 +587,7 @@ export class Server extends Emitter {
 	}
 
 	/**
-	 * @internal Hand what a handler or hook threw to the `error` hook, so one
+	 * @internal Hand what a handler or hook threw, or rejected with, to the `error` hook, so one
 	 * client's message can't take the others down; logged without one.
 	 * @param {unknown} error
 	 * @param {Socket} [socket]
@@ -584,11 +600,44 @@ export class Server extends Emitter {
 			)
 			return
 		}
-		try {
-			this.hooks.error(error, socket)
-		} catch (failure) {
-			console.error('[angelia.io] the `error` listener failed:', failure, 'as it was given:', error)
+		for (const listener of listenersOf(this.hooks.error)) {
+			try {
+				listener(error, socket)
+			} catch (failure) {
+				console.error('[angelia.io] the `error` listener failed:', failure, 'as it was given:', error)
+			}
 		}
+	}
+
+	/**
+	 * @internal Report what `result` rejects with, if it's a promise.
+	 * @param {unknown} result What a handler or a reply's callback returned
+	 * @param {Socket} socket
+	 */
+	watch(result, socket) {
+		if (result instanceof Promise) result.catch(error => this.report(error, socket))
+	}
+
+	/**
+	 * @internal Call every listener registered as `handler`, reporting what
+	 * each throws or rejects with; one failing doesn't keep the rest from
+	 * running. Returns whether none threw.
+	 * @param {any} handler
+	 * @param {Socket} socket
+	 * @param {any} a
+	 * @param {any} b
+	 */
+	run(handler, socket, a, b) {
+		let fine = true
+		for (const listener of listenersOf(handler)) {
+			try {
+				this.watch(listener(socket, a, b), socket)
+			} catch (error) {
+				fine = false
+				this.report(error, socket)
+			}
+		}
+		return fine
 	}
 
 	/**
@@ -600,13 +649,8 @@ export class Server extends Emitter {
 	 * @param {any} [b]
 	 */
 	fire(name, socket, a, b) {
-		try {
-			this.hooks[name]?.(socket, a, b)
-			return true
-		} catch (error) {
-			this.report(error, socket)
-			return false
-		}
+		const hook = this.hooks[name]
+		return !hook || this.run(hook, socket, a, b)
 	}
 
 	#onerror = err => {

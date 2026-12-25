@@ -1,6 +1,6 @@
 {
 	"name": "angelia.io",
-	"version": "6.0.0",
+	"version": "6.1.0",
 	"description": "WebSockets Server and Client API for node.js and the browser, with rooms support.",
 	"author": "@titoBouzout @boredofnames",
 	"license": "GPL",
